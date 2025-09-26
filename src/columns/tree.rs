@@ -234,8 +234,8 @@ mod tests {
 
         let curr_proc = ProcessTask::Process {
             stat: Process::myself().unwrap().stat().unwrap(),
-            proc: Process::myself().unwrap(),
             owner: Process::myself().unwrap().uid().unwrap(),
+            procfs_root: None,
         };
         let prev_stat = Process::myself().unwrap().stat().unwrap();
 
@@ -252,8 +252,8 @@ mod tests {
 
         let curr_proc = ProcessTask::Process {
             stat: Process::myself().unwrap().stat().unwrap(),
-            proc: Process::myself().unwrap(),
             owner: Process::myself().unwrap().uid().unwrap(),
+            procfs_root: None,
         };
         let prev_stat = Process::myself().unwrap().stat().unwrap();
 
@@ -270,8 +270,8 @@ mod tests {
 
         let curr_proc = ProcessTask::Process {
             stat: Process::myself().unwrap().stat().unwrap(),
-            proc: Process::myself().unwrap(),
             owner: Process::myself().unwrap().uid().unwrap(),
+            procfs_root: None,
         };
         let prev_stat = Process::myself().unwrap().stat().unwrap();
 

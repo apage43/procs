@@ -1,4 +1,4 @@
-use procfs::process::{FDInfo, Io, Process, Stat, Status, TasksIter};
+use procfs::process::{FDInfo, Io, Stat, Status, TasksIter};
 use procfs::ProcError;
 use procfs::ProcessCGroup;
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ pub enum ProcessTask {
     Process {
         stat: Stat,
         owner: u32,
-        proc: Process,
+        procfs_root: Option<PathBuf>,
     },
     Task {
         stat: Stat,
@@ -28,28 +28,48 @@ impl ProcessTask {
 
     pub fn cmdline(&self) -> Result<Vec<String>, ProcError> {
         match self {
-            ProcessTask::Process { proc: x, .. } => x.cmdline(),
+            ProcessTask::Process {
+                stat,
+                procfs_root,
+                ..
+            } => crate::util::process_new(stat.pid, procfs_root)?.cmdline(),
             _ => Err(ProcError::Other("not supported".to_string())),
         }
     }
 
     pub fn cgroups(&self) -> Result<Vec<ProcessCGroup>, ProcError> {
         match self {
-            ProcessTask::Process { proc: x, .. } => x.cgroups().map(|x| x.0),
+            ProcessTask::Process {
+                stat,
+                procfs_root,
+                ..
+            } => crate::util::process_new(stat.pid, procfs_root)?
+                .cgroups()
+                .map(|x| x.0),
             _ => Err(ProcError::Other("not supported".to_string())),
         }
     }
 
     pub fn fd(&self) -> Result<Vec<FDInfo>, ProcError> {
         match self {
-            ProcessTask::Process { proc: x, .. } => x.fd()?.collect(),
+            ProcessTask::Process {
+                stat,
+                procfs_root,
+                ..
+            } => crate::util::process_new(stat.pid, procfs_root)?
+                .fd()?
+                .collect(),
             _ => Err(ProcError::Other("not supported".to_string())),
         }
     }
 
     pub fn loginuid(&self) -> Result<u32, ProcError> {
         match self {
-            ProcessTask::Process { proc: x, .. } => x.loginuid(),
+            ProcessTask::Process {
+                stat,
+                procfs_root,
+                ..
+            } => crate::util::process_new(stat.pid, procfs_root)?.loginuid(),
             _ => Err(ProcError::Other("not supported".to_string())),
         }
     }
@@ -63,7 +83,11 @@ impl ProcessTask {
 
     pub fn wchan(&self) -> Result<String, ProcError> {
         match self {
-            ProcessTask::Process { proc: x, .. } => x.wchan(),
+            ProcessTask::Process {
+                stat,
+                procfs_root,
+                ..
+            } => crate::util::process_new(stat.pid, procfs_root)?.wchan(),
             _ => Err(ProcError::Other("not supported".to_string())),
         }
     }
@@ -87,8 +111,6 @@ pub fn collect_proc(
     procfs_path: &Option<PathBuf>,
 ) -> Vec<ProcessInfo> {
     let mut base_procs = Vec::new();
-    let mut base_tasks = HashMap::new();
-    let mut ret = Vec::new();
 
     let all_proc = if let Some(ref x) = procfs_path {
         procfs::process::all_processes_with_root(x)
@@ -101,78 +123,69 @@ pub fn collect_proc(
             if let Ok(stat) = proc.stat() {
                 let io = proc.io().ok();
                 let time = Instant::now();
+                let mut base_tasks = HashMap::new();
                 if with_thread {
                     if let Ok(iter) = proc.tasks() {
                         collect_task(iter, &mut base_tasks);
                     }
                 }
-                base_procs.push((proc.pid(), stat, io, time));
+                base_procs.push((proc.pid(), stat, io, time, base_tasks));
             }
         }
     }
 
     thread::sleep(interval);
 
-    for (pid, prev_stat, prev_io, prev_time) in base_procs {
-        let curr_proc = if let Ok(proc) = crate::util::process_new(pid, procfs_path) {
-            proc
-        } else {
-            continue;
-        };
+    base_procs
+        .into_iter()
+        .filter_map(|(pid, prev_stat, prev_io, prev_time, base_tasks)| {
+            let curr_proc = crate::util::process_new(pid, procfs_path).ok()?;
+            let curr_stat = curr_proc.stat().ok()?;
+            let curr_owner = curr_proc.uid().ok()?;
+            let curr_io = curr_proc.io().ok();
+            let curr_status = curr_proc.status().ok();
+            let curr_time = Instant::now();
+            let interval = curr_time - prev_time;
+            let ppid = curr_stat.ppid;
 
-        let curr_stat = if let Ok(stat) = curr_proc.stat() {
-            stat
-        } else {
-            continue;
-        };
-
-        let curr_owner = if let Ok(owner) = curr_proc.uid() {
-            owner
-        } else {
-            continue;
-        };
-
-        let curr_io = curr_proc.io().ok();
-        let curr_status = curr_proc.status().ok();
-        let curr_time = Instant::now();
-        let interval = curr_time - prev_time;
-        let ppid = curr_stat.ppid;
-
-        if !show_kthreads && (ppid == 2 || pid == 2) {
-            continue;
-        }
-
-        let mut curr_tasks = HashMap::new();
-        if with_thread {
-            if let Ok(iter) = curr_proc.tasks() {
-                collect_task(iter, &mut curr_tasks);
+            if !show_kthreads && (ppid == 2 || pid == 2) {
+                return None;
             }
-        }
 
-        let curr_proc = ProcessTask::Process {
-            stat: curr_stat,
-            owner: curr_owner,
-            proc: curr_proc,
-        };
+            let mut curr_tasks = HashMap::new();
+            if with_thread {
+                if let Ok(iter) = curr_proc.tasks() {
+                    collect_task(iter, &mut curr_tasks);
+                }
+            }
 
-        let proc = ProcessInfo {
-            pid,
-            ppid,
-            curr_proc,
-            prev_stat,
-            curr_io,
-            prev_io,
-            curr_status,
-            interval,
-        };
+            let curr_proc = ProcessTask::Process {
+                stat: curr_stat,
+                owner: curr_owner,
+                procfs_root: procfs_path.clone(),
+            };
 
-        ret.push(proc);
+            let proc = ProcessInfo {
+                pid,
+                ppid,
+                curr_proc,
+                prev_stat,
+                curr_io,
+                prev_io,
+                curr_status,
+                interval,
+            };
 
-        for (tid, (pid, curr_stat, curr_status, curr_io)) in curr_tasks {
-            if let Some((_, prev_stat, _, prev_io)) = base_tasks.remove(&tid) {
-                let proc = ProcessInfo {
+            Some((proc, curr_tasks, base_tasks))
+        })
+        .flat_map(|(proc, curr_tasks, mut base_tasks)| {
+            let interval = proc.interval;
+            let curr_owner = proc.curr_proc.owner();
+            let parent_pid = proc.pid;
+            let tasks = curr_tasks.into_iter().filter_map(move |(tid, (curr_stat, curr_status, curr_io))| {
+                base_tasks.remove(&tid).map(|(prev_stat, _, prev_io)| ProcessInfo {
                     pid: tid,
-                    ppid: pid,
+                    ppid: parent_pid,
                     curr_proc: ProcessTask::Task {
                         stat: curr_stat,
                         owner: curr_owner,
@@ -182,17 +195,16 @@ pub fn collect_proc(
                     prev_io,
                     curr_status,
                     interval,
-                };
-                ret.push(proc);
-            }
-        }
-    }
+                })
+            });
 
-    ret
+            std::iter::once(proc).chain(tasks)
+        })
+        .collect()
 }
 
 #[allow(clippy::type_complexity)]
-fn collect_task(iter: TasksIter, map: &mut HashMap<i32, (i32, Stat, Option<Status>, Option<Io>)>) {
+fn collect_task(iter: TasksIter, map: &mut HashMap<i32, (Stat, Option<Status>, Option<Io>)>) {
     for task in iter {
         let task = if let Ok(x) = task {
             x
@@ -207,7 +219,7 @@ fn collect_task(iter: TasksIter, map: &mut HashMap<i32, (i32, Stat, Option<Statu
             };
             let status = task.status().ok();
             let io = task.io().ok();
-            map.insert(task.tid, (task.pid, stat, status, io));
+            map.insert(task.tid, (stat, status, io));
         }
     }
 }
